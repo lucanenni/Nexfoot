@@ -77,13 +77,28 @@ class UsbBotDevice:
         if self.device.write(self.ep_out, cbw, timeout=ms) != len(cbw):
             raise OSError("short BOT command write")
         result = b""
-        if data_out is not None and length:
-            if self.device.write(self.ep_out, data_out, timeout=ms) != length:
-                raise OSError("short BOT data write")
-        elif data_in_len:
-            result = bytes(self.device.read(self.ep_in, data_in_len, timeout=ms))
-            if len(result) != data_in_len:
-                raise OSError("short BOT data read")
+        import usb.core
+        try:
+            if data_out is not None and length:
+                if self.device.write(self.ep_out, data_out, timeout=ms) != length:
+                    raise OSError("short BOT data write")
+            elif data_in_len:
+                result = bytes(self.device.read(self.ep_in, data_in_len, timeout=ms))
+                if len(result) != data_in_len:
+                    raise OSError("short BOT data read")
+        except usb.core.USBError as error:
+            # libusb hosts: a device that rejects a command STALLs the data
+            # endpoint. Clear the halt and consume the CSW (BOT 6.7.2/6.7.3),
+            # otherwise every later transfer on this pipe fails with EIO.
+            # Windows SCSI pass-through performs this recovery itself.
+            if error.errno != errno.EPIPE:
+                raise
+            self.device.clear_halt(self.ep_in if data_in_len else self.ep_out)
+            try:
+                self.device.read(self.ep_in, 13, timeout=ms)
+            except usb.core.USBError:
+                self.device.clear_halt(self.ep_in)
+            raise OSError("BOT command rejected (endpoint stall cleared)") from error
         csw = bytes(self.device.read(self.ep_in, 13, timeout=ms))
         if len(csw) != 13:
             raise OSError("short BOT status")
