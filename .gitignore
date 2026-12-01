@@ -14,3 +14,6 @@ __pycache__/
 *.fmu
 *.ufw
 *.nexfoot
+
+# BandBox build image: extracted JieLi toolchain (not redistributed)
+bandbox/build-env/jieli-linux-toolchains-*/

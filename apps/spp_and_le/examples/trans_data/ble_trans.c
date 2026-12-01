@@ -46,6 +46,7 @@
 #include "md400_ms32.h"
 #include "md400_preset_storage.h"
 #include "md400_flash_store.h"
+#include "md400_bandbox.h"
 
 #define syscfg_read md400_preset_storage_read
 #define syscfg_write md400_preset_storage_write
@@ -460,6 +461,11 @@ static void trans_role_enter_peripheral(void)
     if (!trans_role_enabled) {
         return;
     }
+    if (md400_bb_is_active()) {
+        /* BandBox mode: scan for the amp only, never advertise. */
+        trans_role_enter_central();
+        return;
+    }
     trans_role_mode = TRANS_ROLE_MODE_PERIPHERAL;
     trans_client_set_midi_scan_connect_enable(0);
     ble_gatt_client_scan_enable(0);
@@ -550,6 +556,30 @@ static void trans_role_on_disconnected(void)
     trans_role_start();
 }
 #endif
+
+static u8 md400_bt_user_enable;   /* defined below */
+
+/* BandBox mode entered or left: drop the current link and restart the role cycle. */
+void trans_bb_mode_changed(void)
+{
+    md400_bb_bt_state(md400_bt_user_enable);
+#if (CONFIG_BT_GATT_CLIENT_NUM && CONFIG_BT_GATT_SERVER_NUM)
+    if (!trans_role_enabled) {
+        return;
+    }
+    if (trans_comm_connected_handle) {
+        /* the disconnect event restarts the cycle in the right role */
+        ble_comm_disconnect(trans_comm_connected_handle);
+        return;
+    }
+    trans_role_timeout_del();
+    if (ble_gatt_client_get_work_state() == BLE_ST_CREATE_CONN) {
+        ble_gatt_client_create_connection_cannel();
+    }
+    ble_gatt_client_scan_enable(0);
+    trans_role_enter_peripheral();
+#endif
+}
 
 /*
  * 修改日期: 2026-02-10
@@ -673,6 +703,9 @@ static u8 md400_bt_user_enable_load(void)
             (rec.magic[2] == '4') && (rec.magic[3] == 'B')) {
             md400_bt_user_enable = rec.enabled ? 1 : 0;
         }
+#if CONFIG_MD400_BANDBOX_ONLY
+        md400_bt_user_enable = 1;   /* BLE is the whole point; the saved setting is kept */
+#endif
     }
     return md400_bt_user_enable;
 }
@@ -2886,8 +2919,18 @@ static u8 md400_foot_mode;
 static u8 md400_pedal_active_preset;
 static u8 md400_pedal_selected_preset;
 static u8 md400_pedal_page;
-static u8 md400_pedal_rotate_value[MD400_PRESET_COUNT]
-                                    [MD400_PEDAL_PAGE_COUNT]
+#if CONFIG_MD400_BANDBOX_ONLY
+/* PEDAL mode never runs: one page of one preset keeps the code paths valid */
+#define MD400_PEDAL_RV_PRESETS      1
+#define MD400_PEDAL_RV_PAGES        1
+#define MD400_PEDAL_RV(p, pg)       md400_pedal_rotate_value[0][0]
+#else
+#define MD400_PEDAL_RV_PRESETS      MD400_PRESET_COUNT
+#define MD400_PEDAL_RV_PAGES        MD400_PEDAL_PAGE_COUNT
+#define MD400_PEDAL_RV(p, pg)       md400_pedal_rotate_value[p][pg]
+#endif
+static u8 md400_pedal_rotate_value[MD400_PEDAL_RV_PRESETS]
+                                    [MD400_PEDAL_RV_PAGES]
                                     [MD400_PEDAL_SLOT_COUNT];
 static u8 md400_pedal_edit_slot = 1;
 static u8 md400_pedal_edit_view;
@@ -5328,8 +5371,8 @@ static void md400_sync_ms32_encoder_runtime_values(void)
 
     for (i = 0; i < MD400_ENCODER_COUNT; i++) {
         if (md400_foot_mode == MD400_FOOT_MODE_PEDAL) {
-            value = md400_pedal_rotate_value[md400_pedal_active_preset]
-                                               [md400_pedal_page][i];
+            value = MD400_PEDAL_RV(md400_pedal_active_preset,
+                                   md400_pedal_page)[i];
         } else {
             value = md400_encoder_runtime_value[i];
         }
@@ -6695,6 +6738,18 @@ static void md400_emit_gesture(u8 event, u8 control, u8 value)
     int display_msg;
     u8 out_value;
 
+    if (md400_bb_is_active()) {
+        if ((control >= 1) && (control <= MD400_ENCODER_COUNT)) {
+            if (event == MD400_EVENT_ENCODER_PRESS) {
+                md400_bb_switch_press(control - 1);
+                md400_led_sync();
+            } else if (event == MD400_EVENT_ENCODER_RELEASE) {
+                md400_bb_switch_release(control - 1);
+                md400_led_sync();
+            }
+        }
+        return;
+    }
     if (md400_daw_active) {
         md400_daw_gesture(event, control);
         return;
@@ -6911,7 +6966,8 @@ static void md400_encoder_button_gesture(u8 encoder, u8 down, u8 value)
     }
 
     /* DAW mode always uses the full press/short/long/combo gesture engine. */
-    if ((md400_foot_mode == MD400_FOOT_MODE_PEDAL) && !md400_daw_active) {
+    if ((md400_foot_mode == MD400_FOOT_MODE_PEDAL) && !md400_daw_active &&
+        !md400_bb_is_active()) {
         index = encoder - 1;
         bit = BIT(index);
         if (down) {
@@ -7339,6 +7395,9 @@ static void md400_daw_enter(void)
 {
     u8 i;
 
+#if CONFIG_MD400_BANDBOX_ONLY
+    return;              /* no DAW host takes over a BandBox-only pedal */
+#endif
     md400_daw_active = 1;
     md400_daw_waiting = 0;
     md400_daw_reset_gestures();
@@ -7459,9 +7518,40 @@ static u8 md400_daw_edit_key(u8 event)
     return 0;
 }
 
+/* BandBox mode keys: short = next page, double = leave (foot mode back to MIDI).
+ * Entered with a double press in PERFORM + PEDAL when no DAW host claims it:
+ * foot mode cycle MIDI -> PEDAL -> BANDBOX -> MIDI. Returns 1 if consumed. */
+static u8 md400_bb_edit_key(u8 event)
+{
+    if (md400_bb_is_active()) {
+        if (event == MD400_EVENT_EDIT_SHORT) {
+            md400_bb_edit_short();
+            md400_led_sync();
+        } else if ((event == MD400_EVENT_EDIT_DOUBLE) && !CONFIG_MD400_BANDBOX_ONLY) {
+            md400_bb_leave();
+            md400_daw_reset_gestures();
+            md400_foot_mode_set(MD400_FOOT_MODE_MIDI);
+            md400_ui_display_sync();
+        }
+        return 1;
+    }
+    if ((event == MD400_EVENT_EDIT_DOUBLE) &&
+        (md400_ui_mode == MD400_UI_MODE_PERFORM) &&
+        (md400_foot_mode == MD400_FOOT_MODE_PEDAL)) {
+        md400_daw_reset_gestures();
+        md400_bb_enter();
+        md400_led_sync();
+        return 1;
+    }
+    return 0;
+}
+
 static void md400_edit_key_event(u8 event)
 {
     if (md400_daw_edit_key(event)) {
+        return;
+    }
+    if (md400_bb_edit_key(event)) {
         return;
     }
     md400_ui_event(event);
@@ -8339,6 +8429,13 @@ static void md400_led_sync(void)
         return;
     }
 
+    if (md400_bb_is_active()) {
+        md400_led_policy_mode = md400_ui_mode;
+        md400_led_policy_mask = md400_bb_led_mask();
+        md400_led_set_mask(md400_led_policy_mask);
+        return;
+    }
+
     if (md400_daw_active) {
         md400_led_policy_mode = md400_ui_mode;
         md400_led_policy_mask = md400_daw_led_mask;
@@ -8374,7 +8471,7 @@ static void md400_ui_display_sync(void)
     md400_led_sync();
     md400_pedal_display_sync_data();
 
-    if (md400_daw_active) {
+    if (md400_daw_active || md400_bb_is_active()) {
         /* The DAW view owns the screen; the normal UI repaints on leave. */
         return;
     }
@@ -8723,8 +8820,7 @@ static void md400_pedal_edit_apply_encoder(u8 editor_encoder, u8 value,
                 ((assignment.type == MD400_MIDI_TYPE_PC) ||
                  (assignment.type == MD400_MIDI_TYPE_PITCH) ||
                  (assignment.type == MD400_MIDI_TYPE_PRESSURE))) {
-                md400_pedal_rotate_value[md400_pedal_active_preset]
-                                          [md400_pedal_page]
+                MD400_PEDAL_RV(md400_pedal_active_preset, md400_pedal_page)
                                           [md400_pedal_edit_slot - 1] = value;
                 md400_ms32_set_encoder_value(md400_pedal_edit_slot, value);
             }
@@ -9447,9 +9543,8 @@ static void md400_pedal_rotate_send(u8 encoder, u8 value, u8 event)
     }
 
     value = md400_clip7(value);
-    runtime_value = &md400_pedal_rotate_value[md400_pedal_active_preset]
-                                                [md400_pedal_page]
-                                                [encoder - 1];
+    runtime_value = &MD400_PEDAL_RV(md400_pedal_active_preset,
+                                    md400_pedal_page)[encoder - 1];
     old_value = *runtime_value;
     *runtime_value = value;
     direction = md400_encoder_direction_event(event, old_value, value);
@@ -9694,6 +9789,10 @@ static void md400_pedal_send_value(u8 channel, u8 value, u8 trigger_value)
     int display_msg;
     u8 out_value;
 
+    if (md400_bb_is_active()) {
+        md400_bb_expression(md400_clip7(value));
+        return;
+    }
     if (md400_daw_active) {
         (void)trigger_value;
         md400_daw_pedal_value(value);
@@ -9827,6 +9926,9 @@ void md400_midi_send_encoder_cc(u8 encoder, u8 value, u8 event)
         return;
     }
 
+    if (md400_bb_is_active()) {
+        return;
+    }
     if (md400_daw_active) {
         md400_daw_rotate(encoder, value, event);
         return;
@@ -10276,6 +10378,18 @@ void md400_preset_storage_boot_prepare(void)
     }
 }
 
+#if CONFIG_MD400_BANDBOX_ONLY
+static void md400_bb_boot_enter(void *priv)
+{
+    (void)priv;
+    if (!md400_bb_is_active()) {
+        md400_daw_reset_gestures();
+        md400_bb_enter();
+        md400_led_sync();
+    }
+}
+#endif
+
 static void md400_control_init(void)
 {
     if (md400_control_ready) {
@@ -10296,6 +10410,10 @@ static void md400_control_init(void)
     }
     md400_control_ready = 1;
     md400_ui_display_sync();
+#if CONFIG_MD400_BANDBOX_ONLY
+    /* after the boot animation and the BLE stack start */
+    sys_timeout_add(NULL, md400_bb_boot_enter, 1500);
+#endif
 }
 
 void md400_display_boot_state_prepare(void)

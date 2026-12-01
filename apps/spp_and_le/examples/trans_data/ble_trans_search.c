@@ -37,6 +37,7 @@
 #include "gatt_common/le_gatt_common.h"
 // 修改日期: 2026-02-10, 修改说明: 引入统一连接状态接口(连接后停止分时切换/禁止再开scan&adv)
 #include "ble_trans.h"
+#include "md400_bandbox.h"
 
 #if CONFIG_APP_SPP_LE && CONFIG_BT_GATT_CLIENT_NUM
 
@@ -76,6 +77,12 @@ static u16 trans_client_notify_handle;
 static u16 trans_client_midi_io_handle;
 static u16 trans_client_midi_properties;
 static att_op_type_e trans_client_midi_write_op;
+/* BandBox mode link (md400_bandbox.c) */
+static u16 trans_bb_write_handle;
+static u16 trans_bb_notify_handle;
+static att_op_type_e trans_bb_write_op;
+static u8 trans_bb_linked;
+static u16 trans_bb_mtu = 23;
 
 #define TRANS_TEST_READ_SEND            0 //测试发数
 //---------------------------------------------------------------------------
@@ -129,6 +136,21 @@ static const target_uuid_t  jl_trans_search_uuid_table[] = {
         .services_uuid128 = {0x03, 0xB8, 0x0E, 0x5A, 0xED, 0xE8, 0x4B, 0x33, 0xA7, 0x51, 0x6C, 0xE3, 0x4E, 0xC4, 0xC7, 0x00},
         .characteristic_uuid16 = 0,
         .characteristic_uuid128 = {0x77, 0x72, 0xE5, 0xDB, 0x38, 0x68, 0x41, 0x12, 0xA1, 0xA9, 0xF2, 0x66, 0x9D, 0x10, 0x6B, 0xF3},
+        .opt_type = ATT_PROPERTY_NOTIFY,
+    },
+    /* JBL BandBox control service: write 0x...0002, notify 0x...0001 */
+    {
+        .services_uuid16 = 0,
+        .services_uuid128 = {0x65, 0x78, 0x63, 0x65, 0x6c, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x00},
+        .characteristic_uuid16 = 0,
+        .characteristic_uuid128 = {0x65, 0x78, 0x63, 0x65, 0x6c, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x02},
+        .opt_type = ATT_PROPERTY_WRITE,
+    },
+    {
+        .services_uuid16 = 0,
+        .services_uuid128 = {0x65, 0x78, 0x63, 0x65, 0x6c, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x00},
+        .characteristic_uuid16 = 0,
+        .characteristic_uuid128 = {0x65, 0x78, 0x63, 0x65, 0x6c, 0x70, 0x6f, 0x69, 0x6e, 0x74, 0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x01},
         .opt_type = ATT_PROPERTY_NOTIFY,
     },
 
@@ -289,6 +311,24 @@ static int trans_client_event_packet_handler(int event, u8 *packet, u16 size, u8
             break;
         }
 
+        if (md400_bb_is_active()) {
+            /* BandBox mode: the amp's name is in the scan response (event 4). */
+            if ((report_pt->event_type == 0) || (report_pt->event_type == 4)) {
+                if (md400_bb_adv_match(report_pt->data, report_pt->length)) {
+                    int ret;
+                    printf("[MD400_BB] found amp rssi=%d evt=%u\r\n", report_pt->rssi,
+                           (unsigned)report_pt->event_type);
+                    ble_gatt_client_scan_enable(0);
+                    ret = ble_gatt_client_create_connection_request(report_pt->address, report_pt->address_type, 0);
+                    if (ret) {
+                        ble_gatt_client_scan_enable(1);
+                    } else {
+                        trans_midi_scan_connect_enable = 0;
+                    }
+                }
+            }
+            break;
+        }
         if ((report_pt->event_type != 0) && (report_pt->event_type != 1)) {
             break;
         }
@@ -333,7 +373,9 @@ static int trans_client_event_packet_handler(int event, u8 *packet, u16 size, u8
         att_data_report_t *report_data = (void *)packet;
         switch (report_data->packet_type) {
         case GATT_EVENT_NOTIFICATION://notify
-            if (trans_client_midi_io_handle && report_data->value_handle == trans_client_midi_io_handle) {
+            if (trans_bb_notify_handle && report_data->value_handle == trans_bb_notify_handle) {
+                md400_bb_on_notify(report_data->blob, report_data->blob_length);
+            } else if (trans_client_midi_io_handle && report_data->value_handle == trans_client_midi_io_handle) {
                 // 修改日期: 2026-02-10, 修改说明: BLE MIDI client接收统一入口(落地rx_buf并触发上层回调)
                 trans_ble_midi_on_rx(report_data->conn_handle, report_data->blob, report_data->blob_length);
             }
@@ -414,6 +456,18 @@ static int trans_client_event_packet_handler(int event, u8 *packet, u16 size, u8
 #endif
 
         if ((0 == opt_hdl->search_uuid->services_uuid16) &&
+            (0 == memcmp(opt_hdl->search_uuid->services_uuid128, md400_bb_service_uuid128, 16))) {
+            if (!memcmp(opt_hdl->search_uuid->characteristic_uuid128, md400_bb_write_uuid128, 16) &&
+                (opt_hdl->properties & (ATT_PROPERTY_WRITE | ATT_PROPERTY_WRITE_WITHOUT_RESPONSE))) {
+                trans_bb_write_handle = opt_hdl->value_handle;
+                /* the JBL app uses Write Request; keep it when offered */
+                trans_bb_write_op = (opt_hdl->properties & ATT_PROPERTY_WRITE) ?
+                                    ATT_OP_WRITE : ATT_OP_WRITE_WITHOUT_RESPOND;
+            } else if (!memcmp(opt_hdl->search_uuid->characteristic_uuid128, md400_bb_notify_uuid128, 16)) {
+                trans_bb_notify_handle = opt_hdl->value_handle;
+            }
+            printf("[MD400_BB] match handle=%04x props=%02x\r\n", opt_hdl->value_handle, opt_hdl->properties);
+        } else if ((0 == opt_hdl->search_uuid->services_uuid16) &&
             (0 == opt_hdl->search_uuid->characteristic_uuid16) &&
             (0 == memcmp(opt_hdl->search_uuid->services_uuid128, ble_midi_service_uuid128, 16)) &&
             (0 == memcmp(opt_hdl->search_uuid->characteristic_uuid128, ble_midi_io_char_uuid128, 16)) &&
@@ -456,10 +510,26 @@ static int trans_client_event_packet_handler(int event, u8 *packet, u16 size, u8
         log_info("GATT_SEARCH_PROFILE_COMPLETE:%04x\n", little_endian_read_16(packet, 0));
         if (trans_client_conn_handle &&
             (trans_client_conn_handle == little_endian_read_16(packet, 0)) &&
+            trans_bb_write_handle && md400_bb_is_active()) {
+            trans_bb_linked = 1;
+            /* No MTU exchange from here: dev3 rebooted right after the link
+             * (larger MTU buffers / server API on a client link). Effect
+             * frames fall back to the compact form when they do not fit. */
+            md400_bb_link_up();
+        } else if (trans_client_conn_handle &&
+            (trans_client_conn_handle == little_endian_read_16(packet, 0)) &&
             !trans_client_midi_io_handle) {
             printf("[TRANS-SEARCH] BLE MIDI IO not found, disconnect handle=%04x\r\n",
                    trans_client_conn_handle);
             ble_comm_disconnect(trans_client_conn_handle);
+        }
+        break;
+
+    case GATT_COMM_EVENT_MTU_EXCHANGE_COMPLETE:
+        if (trans_client_conn_handle &&
+            (little_endian_read_16(packet, 0) == trans_client_conn_handle)) {
+            trans_bb_mtu = little_endian_read_16(packet, 2);
+            printf("[MD400_BB] ATT MTU %u\r\n", (unsigned)trans_bb_mtu);
         }
         break;
 
@@ -510,6 +580,10 @@ int trans_client_search_remote_profile(u16 conn_handle)
     trans_client_midi_io_handle = 0;
     trans_client_midi_properties = 0;
     trans_client_midi_write_op = 0;
+    trans_bb_write_handle = 0;
+    trans_bb_notify_handle = 0;
+    trans_bb_linked = 0;
+    trans_bb_mtu = 23;
     log_info("[DEBUG] Search started, waiting for GATT_COMM_EVENT_GATT_SEARCH_MATCH_UUID...");
 #endif
     return 0;
@@ -529,6 +603,12 @@ int trans_client_search_remote_stop(u16 conn_handle)
         trans_client_midi_io_handle = 0;
         trans_client_midi_properties = 0;
         trans_client_midi_write_op = 0;
+        trans_bb_write_handle = 0;
+        trans_bb_notify_handle = 0;
+        if (trans_bb_linked) {
+            trans_bb_linked = 0;
+            md400_bb_link_down();
+        }
         ble_gatt_server_adv_enable(1);
     }
 #endif
@@ -539,6 +619,36 @@ int trans_client_search_remote_stop(u16 conn_handle)
  * 修改日期: 2026-02-10
  * 修改说明: BLE MIDI client发送能力查询(用于统一发送泵判断当前是否处于client链路)
  */
+u8 trans_bb_client_ready(void)
+{
+    return (trans_client_conn_handle && trans_bb_linked && trans_bb_write_handle) ? 1 : 0;
+}
+
+u16 trans_bb_client_payload(void)
+{
+    return (trans_bb_mtu > 3) ? trans_bb_mtu - 3 : 20;
+}
+
+int trans_bb_client_send(const u8 *data, u16 len)
+{
+    if (!trans_bb_client_ready()) {
+        return GATT_CMD_STACK_NOT_RUN;
+    }
+    if (!ble_comm_att_check_send(trans_client_conn_handle, len)) {
+        return GATT_BUFFER_FULL;
+    }
+    return ble_comm_att_send_data(trans_client_conn_handle, trans_bb_write_handle,
+                                  (u8 *)data, len, trans_bb_write_op);
+}
+
+/* Disconnect the current client link (BandBox mode left). */
+void trans_bb_client_disconnect(void)
+{
+    if (trans_client_conn_handle) {
+        ble_comm_disconnect(trans_client_conn_handle);
+    }
+}
+
 u8 trans_ble_midi_client_is_ready(void)
 {
     return (trans_client_conn_handle && trans_client_midi_io_handle && trans_client_midi_write_op) ? 1 : 0;

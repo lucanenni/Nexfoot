@@ -402,6 +402,7 @@ c_SRC_FILES := \
 	../../../../apps/spp_and_le/examples/trans_data/md400_preset_storage.c \
 	../../../../apps/spp_and_le/examples/trans_data/md400_display.c \
 	../../../../apps/spp_and_le/examples/trans_data/md400_ms32.c \
+	../../../../apps/spp_and_le/examples/trans_data/md400_bandbox.c \
 	../../../../apps/spp_and_le/examples/trans_data/ble_trans_ios_services.c \
 	../../../../apps/spp_and_le/examples/trans_data/ble_trans_search.c \
 	../../../../apps/spp_and_le/examples/tuya/app_tuya.c \

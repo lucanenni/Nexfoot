@@ -3345,8 +3345,18 @@ u16 md400_display_shutdown_start(void)
 #define MD400_DAW_CARD_STRIP_H   4
 #define MD400_DAW_LABEL_Y        12
 #define MD400_DAW_LABEL_H        14
+#if CONFIG_MD400_BANDBOX_ONLY
+/* BandBox cards: few short values, read from standing height */
+#define MD400_DAW_VALUE_Y        34
+#define MD400_DAW_VALUE_H        48
+#define MD400_DAW_VALUE_SCALE    5
+#define MD400_DAW_TITLE_SCALE    3
+#else
 #define MD400_DAW_VALUE_Y        42
 #define MD400_DAW_VALUE_H        28
+#define MD400_DAW_VALUE_SCALE    3
+#define MD400_DAW_TITLE_SCALE    2
+#endif
 #define MD400_DAW_METER_X_PAD    8
 #define MD400_DAW_METER_Y        92
 #define MD400_DAW_METER_H        12
@@ -3482,6 +3492,7 @@ static void md400_daw_draw_top_bar(void)
     u8 status_len;
     u16 status_w;
     u16 title_room;
+    u8 title_scale;
 
     local_irq_disable();
     memcpy(title, md400_daw_title, sizeof(title));
@@ -3502,11 +3513,17 @@ static void md400_daw_draw_top_bar(void)
 
     title_room = MD400_LCD_WIDTH - 18 - 8 - (status_len ? (status_w + 10) : 0);
     title_len = md400_lcd_text_len(title, MD400_DISPLAY_DAW_TITLE_MAX);
-    while (title_len && (md400_daw_text_width(title_len, 2) > title_room)) {
+    /* largest scale that shows the whole title, else scale 2 truncated */
+    title_scale = md400_daw_fit_scale(title_len, title_room, MD400_DAW_TITLE_SCALE);
+    if (title_scale < 2) {
+        title_scale = 2;
+    }
+    while (title_len && (md400_daw_text_width(title_len, title_scale) > title_room)) {
         title_len--;
     }
     if (title_len) {
-        md400_daw_draw_text(18, 7, title, title_len, 2, MD400_LCD_WHITE, MD400_DAW_BG);
+        md400_daw_draw_text(18, (title_scale > 2) ? 3 : 7, title, title_len, title_scale,
+                            MD400_LCD_WHITE, MD400_DAW_BG);
     }
 }
 
@@ -3545,7 +3562,7 @@ static void md400_daw_draw_card_value(u8 index)
     bg = md400_daw_card_bg(color, flags);
 
     md400_daw_draw_text_centered(x + 2, MD400_LCD_CARD_W - 4, y + MD400_DAW_VALUE_Y,
-                                 MD400_DAW_VALUE_H, value, 3,
+                                 MD400_DAW_VALUE_H, value, MD400_DAW_VALUE_SCALE,
                                  (flags & MD400_DISPLAY_DAW_FLAG_LIT) ? MD400_LCD_WHITE : color,
                                  bg);
 
@@ -3631,7 +3648,11 @@ static void md400_daw_draw_card_full(u8 index)
  *   15 CUTOFF value   native Ableton cutoff pane (value 0..127)
  *   16 DIAL cx cy r value accent track background face pointer
  */
+#if CONFIG_MD400_BANDBOX_ONLY
+#define MD400_DAW_RING_SIZE      1536   /* BandBox canvas on; 64 is enough with BB_USE_CANVAS 0 */
+#else
 #define MD400_DAW_RING_SIZE      1536
+#endif
 #define MD400_DAW_DRAWS_PER_TICK 64  /* records per refresh tick ... */
 #define MD400_DAW_DRAW_BUDGET_MS 12  /* ... or until this much time is spent */
 #define MD400_DAW_OP_CLEAR       0x10

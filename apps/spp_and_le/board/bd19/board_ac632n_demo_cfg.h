@@ -20,6 +20,10 @@
 #define NO_CONFIG_PORT						(-1)
 
 // MD400 product feature switches.
+/* BandBox-only build: boots straight into BandBox mode, never leaves it,
+ * ignores DAW hosts and drops the RAM of the unused PEDAL runtime values
+ * and DAW canvas ring. */
+#define CONFIG_MD400_BANDBOX_ONLY                   1
 #define CONFIG_MD400_USB1_HOST_MIDI_ENABLE          1
 #define CONFIG_MD400_USB_HOST_MIDI_ONLY             1
 #define CONFIG_MD400_USB_DEVICE_MIDI_ONLY           1

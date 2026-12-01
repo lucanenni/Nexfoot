@@ -1,5 +1,7 @@
 # Nexfoot firmware
 
+> **This fork:** unofficial BandBox mode for the JBL BandBox amp, see [BANDBOX.md](BANDBOX.md).
+
 Build community firmware for the Nexfoot MIDI foot controller. The firmware
 handles USB and Bluetooth MIDI, presets, and the on-device display. This
 repository also includes display widgets and a Python SDK for DAW integrations.
